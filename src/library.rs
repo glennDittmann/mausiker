@@ -18,6 +18,7 @@ pub struct Track {
     pub path: PathBuf,
     pub title: String,
     pub artist: String,
+    pub composer: Option<String>,
     pub album_artist: String,
     pub album: String,
     pub genre: Option<String>,
@@ -125,6 +126,11 @@ fn read_track(path: &Path) -> Result<Track, lofty::error::FileParseError> {
             .and_then(|tag| tag.artist())
             .map(|value| value.into_owned())
             .unwrap_or_else(|| "Unknown artist".into()),
+        composer: tag
+            .and_then(|tag| tag.get_string(ItemKey::Composer))
+            .map(str::trim)
+            .filter(|composer| !composer.is_empty())
+            .map(ToOwned::to_owned),
         album_artist: tag
             .and_then(|tag| tag.get_string(ItemKey::AlbumArtist))
             .map(ToOwned::to_owned)

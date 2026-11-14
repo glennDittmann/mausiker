@@ -2466,21 +2466,6 @@ fn render(frame: &mut Frame, app: &mut App) {
         header_area,
     );
 
-    let header = Row::new(match view_mode {
-        ViewMode::AlbumMetadata => [
-            "Title", "Artist", "Tracks", "Year", "Length", "Formats", "Size",
-        ],
-        ViewMode::Folders => [
-            "Album folder",
-            "Artist folder",
-            "Tracks",
-            "Year",
-            "Length",
-            "Formats",
-            "Size",
-        ],
-    })
-    .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
     let visible_rows = app.visible_rows();
     let playback = app
         .playback
@@ -2490,6 +2475,37 @@ fn render(frame: &mut Frame, app: &mut App) {
         ViewMode::AlbumMetadata => &app.albums,
         ViewMode::Folders => &app.folder_albums,
     };
+    let composer_width = composer_column_width(visible_rows.iter().filter_map(|row| {
+        if let LibraryRow::Track { album, track } = row {
+            albums[*album].tracks[*track].composer.as_deref()
+        } else {
+            None
+        }
+    }));
+    let composer_header = if composer_width == 1 { "-" } else { "Composer" };
+    let header = Row::new(match view_mode {
+        ViewMode::AlbumMetadata => [
+            "Title",
+            "Artist",
+            composer_header,
+            "Tracks",
+            "Year",
+            "Length",
+            "Formats",
+            "Size",
+        ],
+        ViewMode::Folders => [
+            "Album folder",
+            "Artist folder",
+            composer_header,
+            "Tracks",
+            "Year",
+            "Length",
+            "Formats",
+            "Size",
+        ],
+    })
+    .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
     let folder_groups = &app.folder_groups;
     let expanded_albums = &app.expanded_albums;
     let expanded_discs = &app.expanded_discs;
@@ -2510,6 +2526,7 @@ fn render(frame: &mut Frame, app: &mut App) {
             Row::new([
                 Cell::from(format!("{marker} [FOLDER] {}", group.title))
                     .style(search_match_style(group_matches)),
+                Cell::from(""),
                 Cell::from(""),
                 Cell::from(format!("{} albums", group.albums.len())),
                 Cell::from(""),
@@ -2542,6 +2559,7 @@ fn render(frame: &mut Frame, app: &mut App) {
                 Cell::from(format!("{marker} [ALBUM] {}", album.title))
                     .style(search_match_style(title_matches)),
                 Cell::from(album.artist.clone()).style(search_match_style(artist_matches)),
+                Cell::from(""),
                 Cell::from(if album_has_multiple_discs(album) {
                     format!(
                         "{} discs · {} tracks",
@@ -2600,6 +2618,7 @@ fn render(frame: &mut Frame, app: &mut App) {
             Row::new([
                 Cell::from(format!("  {marker} [DISC {number}{total}]{subtitle}")),
                 Cell::from(""),
+                Cell::from(""),
                 Cell::from(format!("{} tracks", disc_tracks.len())),
                 Cell::from(
                     first
@@ -2657,6 +2676,7 @@ fn render(frame: &mut Frame, app: &mut App) {
                     Style::default()
                 }),
                 Cell::from(track.artist.clone()).style(search_match_style(artist_matches)),
+                Cell::from(track.composer.clone().unwrap_or_else(|| "-".into())),
                 Cell::from(""),
                 Cell::from(
                     track
@@ -2688,6 +2708,7 @@ fn render(frame: &mut Frame, app: &mut App) {
         [
             Constraint::Fill(3),
             Constraint::Fill(2),
+            Constraint::Length(composer_width),
             Constraint::Fill(2),
             Constraint::Length(6),
             Constraint::Length(7),
@@ -3720,6 +3741,14 @@ fn album_format_summary_from_refs(tracks: &[&Track]) -> String {
     }
 }
 
+// Keep an empty composer column to a single cell, including its header.
+fn composer_column_width<'a>(composers: impl Iterator<Item = &'a str>) -> u16 {
+    composers
+        .map(|composer| Line::raw(composer).width())
+        .max()
+        .map_or(1, |width| width.clamp(8, 28) as u16)
+}
+
 fn format_bytes(bytes: u64) -> String {
     const MIB: u64 = 1024 * 1024;
     if bytes >= MIB {
@@ -3745,6 +3774,7 @@ mod tests {
             path: PathBuf::from(format!("{track_number}.mp3")),
             title: title.into(),
             artist: artist.into(),
+            composer: None,
             album_artist: album_artist.into(),
             album: album.into(),
             genre: Some("Hip-Hop".into()),
@@ -3756,6 +3786,59 @@ mod tests {
             duration: Some(Duration::from_secs(180)),
             bytes: 1,
         }
+    }
+
+    #[test]
+    fn composer_column_expands_and_shrinks_with_displayed_metadata() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut composed = track(
+            "Moonlight Sonata",
+            "Solomon",
+            "Various Artists",
+            "Classical",
+            1,
+        );
+        composed.composer = Some("Ludwig van Beethoven".into());
+        let missing = track("Other piece", "Solomon", "Various Artists", "Classical", 2);
+        let mut app = App::from_tracks(PathBuf::new(), vec![composed, missing], 0);
+        app.expanded_albums.insert(0);
+        let mut terminal = Terminal::new(TestBackend::new(160, 24)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let lines: Vec<String> = terminal
+            .backend()
+            .buffer()
+            .content
+            .chunks(160)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        let header = lines.iter().find(|line| line.contains("Composer")).unwrap();
+        let column = header.find("Composer").unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("Ludwig van Beethoven"))
+        );
+        let missing_row = lines
+            .iter()
+            .find(|line| line.contains("Other piece"))
+            .unwrap();
+        // Buffer coordinates are character cells, not UTF-8 byte offsets.
+        let column = header[..column].chars().count();
+        assert_eq!(missing_row.chars().nth(column), Some('-'));
+
+        app.albums[0].tracks[0].composer = None;
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let lines: Vec<String> = terminal
+            .backend()
+            .buffer()
+            .content
+            .chunks(160)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        let header = lines.iter().find(|line| line.contains("Formats")).unwrap();
+        assert!(!header.contains("Composer"));
+        assert!(header.contains("- Tracks"));
     }
 
     #[test]
