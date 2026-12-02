@@ -22,6 +22,7 @@ use ratatui::{
 };
 
 use crate::{
+    artwork,
     conversion::{self, CompletedConversion},
     library::{self, Track},
     musicbrainz::{self, AlbumMatch},
@@ -50,14 +51,16 @@ enum ViewMode {
 enum TrackFilter {
     NoReleaseDate,
     NoGenre,
+    NoArtwork,
     New,
 }
 
 impl TrackFilter {
-    const OPTIONS: [Option<Self>; 4] = [
+    const OPTIONS: [Option<Self>; 5] = [
         None,
         Some(Self::NoReleaseDate),
         Some(Self::NoGenre),
+        Some(Self::NoArtwork),
         Some(Self::New),
     ];
 
@@ -65,12 +68,13 @@ impl TrackFilter {
         match self {
             Self::NoReleaseDate => "No release date",
             Self::NoGenre => "No genre",
+            Self::NoArtwork => "No embedded cover",
             Self::New => "New (last 2 weeks)",
         }
     }
 }
 
-const HELP_CONTROLS: [(&str, &str); 18] = [
+const HELP_CONTROLS: [(&str, &str); 19] = [
     ("j / ↓ · k / ↑", "Move selection"),
     ("Enter", "Toggle selected album, disc, or folder"),
     ("→ / l", "Expand selected album, disc, or folder"),
@@ -79,6 +83,7 @@ const HELP_CONTROLS: [(&str, &str); 18] = [
     ("e", "Edit selected album, disc, or track metadata"),
     ("i", "Show selected file path(s)"),
     ("m", "Compare metadata and fetch MusicBrainz genres"),
+    ("a", "Fetch and review missing album covers"),
     ("r", "Review and rename selected track(s)"),
     ("v", "Toggle album-metadata and folder views"),
     ("f", "Choose a track filter"),
@@ -530,7 +535,19 @@ fn write_editor_metadata(
     )
 }
 
+enum ArtworkDialog {
+    Loading,
+    Ready(artwork::Plan),
+    Writing,
+    Message(Vec<String>),
+}
+
 struct App {
+    artwork_dialog: Option<ArtworkDialog>,
+    artwork_receiver: Option<Receiver<Result<artwork::Plan, String>>>,
+    artwork_write_receiver: Option<Receiver<Vec<String>>>,
+    artwork_scroll: usize,
+    artwork_scroll_max: usize,
     root: PathBuf,
     albums: Vec<Album>,
     folder_albums: Vec<Album>,
@@ -573,12 +590,17 @@ pub fn run(terminal: &mut DefaultTerminal, root: PathBuf) -> io::Result<()> {
             app.refresh_playback();
             app.refresh_conversion();
             app.refresh_musicbrainz_comparison();
+            app.refresh_artwork();
             terminal.draw(|frame| render(frame, &mut app))?;
             if !event::poll(Duration::from_millis(200))? {
                 continue;
             }
             if let event::Event::Key(key) = event::read()? {
                 if !key.is_press() {
+                    continue;
+                }
+                if app.artwork_dialog.is_some() {
+                    app.handle_artwork(key.code);
                     continue;
                 }
                 if app.delete_confirmation.is_some() {
@@ -642,6 +664,7 @@ pub fn run(terminal: &mut DefaultTerminal, root: PathBuf) -> io::Result<()> {
                     KeyCode::Char('r') => app.rename_selected(),
                     KeyCode::Char('i') => app.open_path_inspector(),
                     KeyCode::Char('m') => app.open_musicbrainz_comparison(),
+                    KeyCode::Char('a') => app.open_artwork(),
                     KeyCode::Char('v') => app.toggle_view(),
                     KeyCode::Char('f') => app.open_filter_menu(),
                     KeyCode::Char('c') => app.enqueue_selected(),
@@ -691,6 +714,11 @@ impl App {
             search_input: None,
             editor: None,
             path_inspector: None,
+            artwork_dialog: None,
+            artwork_receiver: None,
+            artwork_write_receiver: None,
+            artwork_scroll: 0,
+            artwork_scroll_max: 0,
             musicbrainz_comparison: None,
             musicbrainz_receiver: None,
             status: None,
@@ -1079,6 +1107,90 @@ impl App {
             selected: 0,
             horizontal_offset: 0,
         });
+    }
+
+    fn open_artwork(&mut self) {
+        let Some(tracks) = self.selected_tracks() else {
+            return;
+        };
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = sender.send(artwork::prepare(tracks));
+        });
+        self.artwork_receiver = Some(receiver);
+        self.artwork_scroll = 0;
+        self.artwork_dialog = Some(ArtworkDialog::Loading);
+    }
+
+    fn refresh_artwork(&mut self) {
+        if let Some(receiver) = &self.artwork_receiver {
+            match receiver.try_recv() {
+                Ok(result) => {
+                    self.artwork_receiver = None;
+                    self.artwork_dialog = Some(match result {
+                        Ok(plan) => ArtworkDialog::Ready(plan),
+                        Err(error) => {
+                            ArtworkDialog::Message(error.lines().map(str::to_owned).collect())
+                        }
+                    });
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.artwork_receiver = None;
+                    self.artwork_dialog = Some(ArtworkDialog::Message(vec![
+                        "Artwork lookup stopped unexpectedly".into(),
+                    ]));
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(receiver) = &self.artwork_write_receiver {
+            match receiver.try_recv() {
+                Ok(results) => {
+                    self.artwork_write_receiver = None;
+                    self.artwork_dialog = Some(ArtworkDialog::Message(results));
+                    self.rescan_preserving_browser_state();
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.artwork_write_receiver = None;
+                    self.artwork_dialog = Some(ArtworkDialog::Message(vec![
+                        "Artwork writer stopped unexpectedly; inspect files before retrying".into(),
+                    ]));
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    fn handle_artwork(&mut self, key: KeyCode) {
+        if matches!(self.artwork_dialog, Some(ArtworkDialog::Writing)) {
+            return;
+        }
+        match key {
+            KeyCode::Esc | KeyCode::Char('n') => {
+                self.artwork_dialog = None;
+                self.artwork_receiver = None;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.artwork_scroll = (self.artwork_scroll + 1).min(self.artwork_scroll_max);
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.artwork_scroll = self.artwork_scroll.saturating_sub(1)
+            }
+            KeyCode::Char('y') if matches!(self.artwork_dialog, Some(ArtworkDialog::Ready(_))) => {
+                let Some(ArtworkDialog::Ready(plan)) = self.artwork_dialog.take() else {
+                    return;
+                };
+                self.stop_playback();
+                let (sender, receiver) = mpsc::channel();
+                thread::spawn(move || {
+                    let _ = sender.send(artwork::apply(plan));
+                });
+                self.artwork_write_receiver = Some(receiver);
+                self.artwork_scroll = 0;
+                self.artwork_dialog = Some(ArtworkDialog::Writing);
+            }
+            _ => {}
+        }
     }
 
     fn open_musicbrainz_comparison(&mut self) {
@@ -2032,6 +2144,7 @@ impl App {
             None => true,
             Some(TrackFilter::NoReleaseDate) => track.release_date.is_none(),
             Some(TrackFilter::NoGenre) => track.genre.is_none(),
+            Some(TrackFilter::NoArtwork) => !track.has_embedded_artwork,
             Some(TrackFilter::New) => track_is_new(track),
         }
     }
@@ -2735,7 +2848,7 @@ fn render(frame: &mut Frame, app: &mut App) {
     } else if let Some(status) = &app.status {
         format!("{status} · c queue · C convert · d delete originals · q quit")
     } else {
-        "↑/k ↓/j select · Enter toggle · Space play/stop · e edit · i path · m MusicBrainz · r rename · f filter · c queue · C convert · d delete · v view · Ctrl-K search · ? help · q quit"
+        "↑/k ↓/j select · Enter toggle · Space play/stop · e edit · i path · m MusicBrainz · a covers · r rename · f filter · c queue · C convert · d delete · v view · Ctrl-K search · ? help · q quit"
             .into()
     };
     frame.render_widget(
@@ -2748,6 +2861,9 @@ fn render(frame: &mut Frame, app: &mut App) {
     }
     if let Some(paths) = &app.path_inspector {
         render_path_inspector(frame, paths);
+    }
+    if let Some(dialog) = &app.artwork_dialog {
+        app.artwork_scroll_max = render_artwork(frame, dialog, app.artwork_scroll);
     }
     if let Some(comparison) = &app.musicbrainz_comparison {
         render_musicbrainz_comparison(frame, comparison);
@@ -2782,6 +2898,98 @@ fn overlay_block(title: &str) -> Block<'static> {
         .title(title.to_owned())
 }
 
+fn render_artwork(frame: &mut Frame, dialog: &ArtworkDialog, scroll: usize) -> usize {
+    let area = frame.area();
+    frame.render_widget(Clear, area);
+    let block = overlay_block(" Album artwork ");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let rows = Layout::vertical([Constraint::Min(0), Constraint::Length(2)]).split(inner);
+    let (lines, footer) = match dialog {
+        ArtworkDialog::Loading => (
+            vec![Line::raw(
+                "Looking for local artwork, then online artwork (up to 3 MusicBrainz attempts with backoff)…",
+            )],
+            "Esc cancel",
+        ),
+        ArtworkDialog::Writing => (
+            vec![Line::raw("Embedding and verifying audio; please wait…")],
+            "Writing verified copies",
+        ),
+        ArtworkDialog::Message(lines) => (
+            lines.iter().cloned().map(Line::raw).collect(),
+            "↑/↓ scroll · Esc close",
+        ),
+        ArtworkDialog::Ready(plan) => {
+            let mut lines = vec![
+                Line::raw(plan.title.clone()),
+                Line::raw(plan.cover.source.clone()),
+                Line::raw(format!(
+                    "{} × {} px · {} KiB per track · {} to embed · {} skipped",
+                    plan.cover.image.width(),
+                    plan.cover.image.height(),
+                    plan.cover.bytes.len().div_ceil(1024),
+                    plan.ready.len(),
+                    plan.skipped.len()
+                )),
+                Line::raw(
+                    "Confirm that this is the correct release/cover. Existing artwork is preserved.",
+                ),
+                Line::raw(""),
+            ];
+            lines.extend(
+                plan.ready
+                    .iter()
+                    .map(|(path, _)| Line::raw(format!("Embed: {}", path.display()))),
+            );
+            lines.extend(
+                plan.skipped
+                    .iter()
+                    .map(|reason| Line::raw(format!("Skip: {reason}"))),
+            );
+            (lines, "↑/↓ scroll · y embed in listed tracks · Esc cancel")
+        }
+    };
+    let columns =
+        Layout::horizontal([Constraint::Percentage(30), Constraint::Percentage(70)]).split(rows[0]);
+    let text_area = if let ArtworkDialog::Ready(plan) = dialog {
+        let width = columns[0].width.saturating_sub(2) as u32;
+        let height = columns[0].height as u32 * 2;
+        if width > 0 && height > 0 {
+            let thumb = plan.cover.image.thumbnail(width, height).to_rgb8();
+            let mut art_lines = Vec::new();
+            for y in (0..thumb.height()).step_by(2) {
+                let mut spans = Vec::new();
+                for x in 0..thumb.width() {
+                    let top = thumb.get_pixel(x, y).0;
+                    let bottom = thumb.get_pixel(x, (y + 1).min(thumb.height() - 1)).0;
+                    spans.push(ratatui::text::Span::styled(
+                        "▀",
+                        Style::default()
+                            .fg(Color::Rgb(top[0], top[1], top[2]))
+                            .bg(Color::Rgb(bottom[0], bottom[1], bottom[2])),
+                    ));
+                }
+                art_lines.push(Line::from(spans));
+            }
+            frame.render_widget(Paragraph::new(art_lines), columns[0]);
+        }
+        columns[1]
+    } else {
+        rows[0]
+    };
+    let paragraph = Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false });
+    let max_scroll = paragraph
+        .line_count(text_area.width)
+        .saturating_sub(text_area.height as usize);
+    frame.render_widget(
+        paragraph.scroll((scroll.min(max_scroll).min(u16::MAX as usize) as u16, 0)),
+        text_area,
+    );
+    frame.render_widget(Paragraph::new(footer), rows[1]);
+    max_scroll
+}
+
 fn render_musicbrainz_comparison(frame: &mut Frame, comparison: &MusicBrainzComparison) {
     let width = 112.min(frame.area().width.saturating_sub(4));
     let height = 13.min(frame.area().height.saturating_sub(4)).max(7);
@@ -2796,7 +3004,7 @@ fn render_musicbrainz_comparison(frame: &mut Frame, comparison: &MusicBrainzComp
             local,
             " MusicBrainz ",
             vec![Line::styled(
-                "Searching MusicBrainz…",
+                "Searching MusicBrainz (up to 3 attempts with backoff)…",
                 Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
             )],
             "Searching for the best album match and its release-group genres".into(),
@@ -3001,7 +3209,7 @@ fn render_help(frame: &mut Frame, scroll: usize) {
 
 fn render_filter_menu(frame: &mut Frame, selected: usize) {
     let width = 42.min(frame.area().width.saturating_sub(4));
-    let height = 10.min(frame.area().height.saturating_sub(4));
+    let height = (TrackFilter::OPTIONS.len() as u16 + 6).min(frame.area().height.saturating_sub(4));
     let popup = ratatui::layout::Rect {
         x: frame.area().x + (frame.area().width.saturating_sub(width)) / 2,
         y: frame.area().y + (frame.area().height.saturating_sub(height)) / 2,
@@ -3779,6 +3987,7 @@ mod tests {
             album: album.into(),
             genre: Some("Hip-Hop".into()),
             release_date: Some("2005".into()),
+            has_embedded_artwork: true,
             track_number: Some(track_number),
             disc_number: None,
             disc_total: None,
@@ -3786,6 +3995,46 @@ mod tests {
             duration: Some(Duration::from_secs(180)),
             bytes: 1,
         }
+    }
+
+    #[test]
+    fn artwork_preview_renders_at_small_sizes_and_cancel_never_starts_a_writer() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let plan = artwork::Plan {
+            title: "Test artist — Test album".into(),
+            cover: artwork::Cover {
+                bytes: vec![],
+                image: image::DynamicImage::new_rgb8(80, 80),
+                source: "Local: /example/cover.jpg".into(),
+            },
+            ready: vec![(PathBuf::from("/example/one.m4a"), [0; 32])],
+            skipped: vec!["/example/two.m4a: existing artwork preserved".into()],
+        };
+        let mut app = App::from_tracks(PathBuf::from("/example"), vec![], 0);
+        app.artwork_dialog = Some(ArtworkDialog::Ready(plan));
+        for (width, height) in [(100, 24), (30, 10), (1, 1)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| {
+                    render_artwork(frame, app.artwork_dialog.as_ref().unwrap(), 0);
+                })
+                .unwrap();
+            if width == 100 {
+                let content = terminal
+                    .backend()
+                    .buffer()
+                    .content
+                    .iter()
+                    .map(|cell| cell.symbol())
+                    .collect::<String>();
+                assert!(content.contains("y embed"));
+                assert!(content.contains("Local:"));
+                assert!(content.contains("one.m4a"));
+            }
+        }
+        app.handle_artwork(KeyCode::Esc);
+        assert!(app.artwork_dialog.is_none());
+        assert!(app.artwork_write_receiver.is_none());
     }
 
     #[test]
@@ -4051,6 +4300,32 @@ mod tests {
                 LibraryRow::Track { album: 0, track: 0 }
             ]
         );
+    }
+
+    #[test]
+    fn missing_cover_filter_hides_complete_albums_and_covered_tracks() {
+        let mut missing = track("Missing", "Artist", "Artist", "Album", 1);
+        missing.has_embedded_artwork = false;
+        let mut app = App::from_tracks(
+            PathBuf::new(),
+            vec![
+                missing,
+                track("Covered", "Artist", "Artist", "Album", 2),
+                track("Complete", "Artist", "Artist", "Other album", 1),
+            ],
+            0,
+        );
+        app.active_filter = Some(TrackFilter::NoArtwork);
+        app.expanded_albums.insert(0);
+        assert_eq!(
+            app.visible_rows(),
+            vec![
+                LibraryRow::Album(0),
+                LibraryRow::Track { album: 0, track: 0 },
+            ]
+        );
+        app.albums[0].tracks[0].has_embedded_artwork = true;
+        assert!(app.visible_rows().is_empty());
     }
 
     #[test]

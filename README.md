@@ -10,7 +10,7 @@
 - Browse a library grouped by album and primary artist; expand multi-disc albums into discs and tracks.
 - Show track numbers, album duration, file size, format, and release year.
 - Search album titles, primary artists, and featured track artists.
-- Filter tracks missing either a release date or genre.
+- Filter tracks missing a release date, genre, or embedded cover artwork.
 - Edit metadata from the terminal:
   - Album edits update the album artist, title, genre, and release date across all tracks in that album.
   - Single-disc album edits can assign disc number, disc total, and disc subtitle across the ripped disc in one save.
@@ -40,6 +40,7 @@
 | `e` | Edit selected album, disc, or track metadata |
 | `i` | Show selected file path(s) |
 | `m` | Compare metadata and fetch MusicBrainz genres |
+| `a` | Fetch and review missing album covers |
 | `r` | Review and rename selected track(s) |
 | `v` | Toggle album-metadata and folder views |
 | `f` | Choose a track filter |
@@ -82,6 +83,22 @@ Select a track or expanded album and press `c` to queue its non-M4A tracks. Pres
 
 Original files are always kept after conversion. Press `d` only when you are ready to remove successfully verified originals; the app asks for an explicit `y` confirmation and verifies each output once more before deletion. Existing output files are never overwritten.
 
+## Portable album covers
+
+Press `f` and choose **No embedded cover** to show albums with at least one track missing embedded artwork. Expanding an album shows only the matching tracks. A local `cover.jpg` alone does not count as embedded artwork. The filter refreshes after embedding, so completed albums disappear automatically.
+
+Select an album, disc, or track and press `a`. Mausiker checks matching tracks in the same directory for embedded front artwork, then local `cover`, `cover-art`, `folder`, or `front` JPEG/PNG files, then fetches a 1200-pixel front cover from [Cover Art Archive](https://musicbrainz.org/doc/Cover_Art_Archive/API) using an exact MusicBrainz album-title and artist match. No API key is needed. An online match can still be a different release edition: inspect the image and release link before confirming. Spotify and Wikipedia lookup are not implemented; a downloaded JPEG or PNG can be supplied as `cover.jpg` or `cover.png`.
+
+MusicBrainz requests are spaced at least 1.1 seconds apart within the running app. Temporary HTTP 429/502/503/504 responses receive at most two retries, with 2- and 4-second backoff or a longer `Retry-After` delay. A requested delay over 60 seconds or an HTTP-date stops automatic retries and is shown in the error. Persistent failures include available rate-limit diagnostics. Local cover files bypass MusicBrainz entirely.
+
+The preview shows the artwork, source, dimensions, size per track, affected paths, and skipped files. Terminal cells make the preview blocky; use the displayed dimensions to judge source resolution. Press `y` to embed or `Esc` to cancel; use arrow keys to scroll. Mixed album tags or directories require selecting a single disc or track. Only M4A files are updated, and any existing artwork is preserved. No artwork is fetched or written during ordinary library scans.
+
+Covers are reduced to at most 1000 pixels on the longest edge, preserving aspect ratio without upscaling. Mausiker chooses the smallest of the source file (when no resize is needed), PNG, and quality-88 JPEG. Sources smaller than 500 pixels on either side are rejected with a filename and size; resizing cannot restore missing detail. Inputs are limited to 8 MiB with bounded image decoding; embedded images are limited to 1 MiB.
+
+Each track gets its own standard MP4 `covr` image, so artwork travels with individual files. Audio is not re-encoded. Before replacing a track, Mausiker writes a temporary copy in the same directory, verifies the cover, audio properties, and a SHA-256 hash of the compressed media payload, and checks that the original has not changed since preview. Each track is committed separately; the result dialog reports successes and failures. Existing partial files are never overwritten.
+
+Conversion preserves existing artwork and fills missing covers from matching sibling tracks or local cover files before output verification. It does not fetch online covers automatically; use `a` on the resulting M4As for online lookup and review.
+
 ## Run
 
 Scan the current directory:
@@ -95,8 +112,6 @@ Or scan a specific music directory:
 ```sh
 cargo run -- /path/to/music
 ```
-
-Conversion is intentionally not enabled yet: the next feature will build an explicit conversion queue with a separate output folder and post-conversion verification before any deletion can be offered.
 
 [Ratatui]: https://ratatui.rs
 

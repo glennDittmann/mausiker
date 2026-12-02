@@ -44,12 +44,22 @@
 - [x] Compare selected album metadata with the best MusicBrainz release match without changing tags automatically.
 - [x] Fetch ranked MusicBrainz release-group genres and explicitly apply the top genre to the selected album, disc, or track.
 
+## Portable album grouping
+
+- [ ] Audit and fix missing or inconsistent album-artist tags in the Linux library before copying albums to other devices, so Apple Music groups featured-artist tracks into one album (for example, `The Massacre` with album artist `50 Cent`). Preserve individual track artist credits and write the album artist into the files rather than only inferring it for display.
+
 ## Album artwork embedding
 
-- [ ] Detect whether each track already has embedded front-cover artwork and preserve it by default.
-- [ ] Resolve missing album artwork in a deterministic order: another track from the same album, then a local `cover`/`folder`/`front` JPEG or PNG, then an optional confirmed Cover Art Archive result.
-- [ ] Match albums using album artist, album title, and directory so similarly named releases cannot accidentally share artwork.
-- [ ] Show an album-level preview of the selected artwork, its source, affected tracks, and any skipped or ambiguous tracks before writing.
-- [ ] Embed one verified JPEG or PNG into every M4A track as standard `covr` metadata without re-encoding audio; reject unsupported or excessively large images.
-- [ ] Write changes to a same-directory partial file, reopen it to verify artwork and audio properties, and only then atomically publish it; never replace existing artwork without explicit confirmation.
-- [ ] Integrate artwork embedding into conversion before the existing output verification and final rename, and use the same safe temporary-copy workflow for existing M4A files.
+- [x] Add a `No embedded cover` filter for albums with tracks missing artwork.
+
+- [x] Bake album covers into the music files before copying them to other systems, so artwork travels with the tracks; retain artwork already embedded in existing files.
+- [x] Detect whether each track already has embedded front-cover artwork and preserve it by default.
+- [x] Resolve missing album artwork in a deterministic order: another track from the same album, then a local `cover`/`folder`/`front` JPEG or PNG, then an optional confirmed Cover Art Archive result.
+- [x] Match albums using album artist, album title, and directory so similarly named releases cannot accidentally share artwork.
+- [x] Show an album-level preview of the selected artwork, its source, affected tracks, and any skipped or ambiguous tracks before writing.
+- [ ] Show the artwork as a true in-terminal image where supported (for example Kitty graphics, Sixel, or iTerm2), preserving its aspect ratio; detect support and keep the current character-cell preview as a fallback.
+- [x] Embed one verified JPEG or PNG into every M4A track as standard `covr` metadata without re-encoding audio; reject unsupported or excessively large images.
+- [x] Write changes to a same-directory partial file, reopen it to verify artwork and audio properties, and only then atomically publish it; never replace existing artwork without explicit confirmation.
+- [x] Integrate artwork embedding into conversion before the existing output verification and final rename, and use the same safe temporary-copy workflow for existing M4A files.
+
+- [ ] Compare the 1000-pixel default visually against the forthcoming example album and an existing embedded-cover album; live lookup and collection writes have not been exercised yet.

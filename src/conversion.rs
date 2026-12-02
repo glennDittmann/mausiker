@@ -73,6 +73,7 @@ pub fn convert(library_root: &Path, source: &Path) -> Result<CompletedConversion
             message.lines().next().unwrap_or("unknown error")
         ));
     }
+    crate::artwork::fill_conversion(source, &temporary)?;
     verify_output(&temporary)?;
     fs::rename(&temporary, &output).map_err(|error| error.to_string())?;
     Ok(CompletedConversion {

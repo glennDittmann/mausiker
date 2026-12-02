@@ -23,6 +23,7 @@ pub struct Track {
     pub album: String,
     pub genre: Option<String>,
     pub release_date: Option<String>,
+    pub has_embedded_artwork: bool,
     pub track_number: Option<u32>,
     pub disc_number: Option<u32>,
     pub disc_total: Option<u32>,
@@ -109,7 +110,7 @@ fn is_supported_audio(path: &Path) -> bool {
         Some(extension) if matches!(extension.as_str(), "mp3" | "m4a" | "mp4" | "aac" | "flac" | "wav" | "ogg" | "opus"))
 }
 
-fn read_track(path: &Path) -> Result<Track, lofty::error::FileParseError> {
+pub(crate) fn read_track(path: &Path) -> Result<Track, lofty::error::FileParseError> {
     let tagged_file = read_from_path(path)?;
     let tag = tagged_file.primary_tag();
     let fallback_title = path
@@ -118,6 +119,10 @@ fn read_track(path: &Path) -> Result<Track, lofty::error::FileParseError> {
         .unwrap_or("Untitled");
     Ok(Track {
         path: path.to_path_buf(),
+        has_embedded_artwork: tagged_file
+            .tags()
+            .iter()
+            .any(|tag| !tag.pictures().is_empty()),
         title: tag
             .and_then(|tag| tag.title())
             .map(|value| value.into_owned())

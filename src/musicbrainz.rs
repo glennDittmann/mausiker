@@ -68,18 +68,106 @@ fn ranked_genres(mut genres: Vec<Genre>) -> Vec<String> {
     genres.into_iter().map(|genre| genre.name).collect()
 }
 
+struct ApiResponse {
+    status: u16,
+    retry_after: Option<String>,
+    rate_limit_zone: Option<String>,
+    rate_limit_who: Option<String>,
+    body: String,
+}
+
 fn request_json<T: DeserializeOwned>(url: &str) -> Result<T, String> {
-    wait_for_request_slot();
-    let mut response = ureq::get(url)
-        .header("User-Agent", USER_AGENT)
-        .call()
-        .map_err(|error| format!("MusicBrainz request failed: {error}"))?;
-    let body = response
-        .body_mut()
-        .read_to_string()
-        .map_err(|error| format!("Could not read MusicBrainz response: {error}"))?;
-    serde_json::from_str(&body)
-        .map_err(|error| format!("Could not parse MusicBrainz response: {error}"))
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(30)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    request_with_retries(
+        || {
+            wait_for_request_slot();
+            let mut response = agent
+                .get(url)
+                .header("User-Agent", USER_AGENT)
+                .call()
+                .map_err(|error| format!("MusicBrainz request failed: {error}"))?;
+            let header = |name| {
+                response
+                    .headers()
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned)
+            };
+            let status = response.status().as_u16();
+            let retry_after = header("retry-after");
+            let rate_limit_zone = header("x-ratelimit-zone");
+            let rate_limit_who = header("x-ratelimit-who");
+            let body = if (200..300).contains(&status) {
+                response
+                    .body_mut()
+                    .with_config()
+                    .limit(2 * 1024 * 1024)
+                    .read_to_string()
+                    .map_err(|error| format!("Could not read MusicBrainz response: {error}"))?
+            } else {
+                String::new()
+            };
+            Ok(ApiResponse {
+                status,
+                retry_after,
+                rate_limit_zone,
+                rate_limit_who,
+                body,
+            })
+        },
+        thread::sleep,
+    )
+}
+
+// Three total attempts. Never retry sooner than Retry-After; if the server asks
+// for a long wait or supplies a date, stop and show that value instead.
+fn request_with_retries<T: DeserializeOwned>(
+    mut fetch: impl FnMut() -> Result<ApiResponse, String>,
+    mut sleep: impl FnMut(Duration),
+) -> Result<T, String> {
+    for attempt in 0..3 {
+        let response = fetch()?;
+        if (200..300).contains(&response.status) {
+            return serde_json::from_str(&response.body)
+                .map_err(|error| format!("Could not parse MusicBrainz response: {error}"));
+        }
+        if attempt < 2 && matches!(response.status, 429 | 502 | 503 | 504) {
+            let delay = match response.retry_after.as_deref() {
+                None => Some(2 << attempt),
+                Some(value) => value
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|seconds| *seconds <= 60)
+                    .map(|seconds| seconds.max(2 << attempt)),
+            };
+            if let Some(seconds) = delay {
+                sleep(Duration::from_secs(seconds));
+                continue;
+            }
+        }
+        let mut message = format!(
+            "MusicBrainz HTTP {} after {} attempt(s).",
+            response.status,
+            attempt + 1
+        );
+        if let Some(zone) = response.rate_limit_zone {
+            message.push_str(&format!(" Rate-limit zone: {zone}."));
+        }
+        if let Some(who) = response.rate_limit_who {
+            message.push_str(&format!(" Limiter: {who}."));
+        }
+        if let Some(after) = response.retry_after {
+            message.push_str(&format!(" Retry-After: {after}."));
+        }
+        message.push_str(" Try later. For artwork, place cover.jpg or cover.png in the album folder and press a to bypass online lookup.");
+        return Err(message);
+    }
+    unreachable!("the final attempt always returns")
 }
 
 fn wait_for_request_slot() {
@@ -88,7 +176,7 @@ fn wait_for_request_slot() {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(delay) = last_request
         .as_ref()
-        .and_then(|last| Duration::from_secs(1).checked_sub(last.elapsed()))
+        .and_then(|last| Duration::from_millis(1100).checked_sub(last.elapsed()))
     {
         // Holding the lock while waiting also serializes concurrently started lookups.
         thread::sleep(delay);
@@ -164,6 +252,7 @@ struct SearchResponse {
 
 #[derive(Deserialize)]
 struct Release {
+    id: Option<String>,
     title: String,
     #[serde(default, rename = "artist-credit")]
     artist_credit: Vec<ArtistCredit>,
@@ -176,6 +265,33 @@ struct Release {
     score: Option<serde_json::Value>,
     #[serde(rename = "release-group")]
     release_group: Option<ReleaseGroup>,
+}
+
+/// Artwork lookup is deliberately stricter than the metadata comparison.
+pub fn artwork_release(title: &str, artist: &str) -> Result<String, String> {
+    let escape = |value: &str| value.replace('\\', "\\\\").replace('"', "\\\"");
+    let query = format!(
+        "release:\"{}\" AND artist:\"{}\"",
+        escape(title),
+        escape(artist)
+    );
+    let response: SearchResponse = request_json(&format!(
+        "{API_ROOT}/release?query={}&limit=25&fmt=json",
+        percent_encode(&query)
+    ))?;
+    response
+        .releases
+        .into_iter()
+        .filter(|release| {
+            release.title.eq_ignore_ascii_case(title)
+                && artist_name(&release.artist_credit).eq_ignore_ascii_case(artist)
+        })
+        .max_by_key(|release| score_value(&release.score).unwrap_or(0))
+        .and_then(|release| release.id)
+        .filter(|id| id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
+        .ok_or_else(|| {
+            "No exact artist/title match; place cover.jpg in the album directory.".into()
+        })
 }
 
 #[derive(Deserialize)]
@@ -213,6 +329,71 @@ struct Genre {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn response(status: u16, retry_after: Option<&str>) -> ApiResponse {
+        ApiResponse {
+            status,
+            retry_after: retry_after.map(str::to_owned),
+            rate_limit_zone: Some("search".into()),
+            rate_limit_who: Some("search-shed".into()),
+            body: r#"{"releases":[]}"#.into(),
+        }
+    }
+
+    #[test]
+    fn retries_temporary_errors_and_honors_server_delay() {
+        let mut responses = vec![
+            response(503, Some("7")),
+            response(503, Some("1")),
+            response(200, None),
+        ]
+        .into_iter();
+        let mut delays = Vec::new();
+        let result: SearchResponse =
+            request_with_retries(|| Ok(responses.next().unwrap()), |delay| delays.push(delay))
+                .unwrap();
+        assert!(result.releases.is_empty());
+        assert_eq!(delays, vec![Duration::from_secs(7), Duration::from_secs(4)]);
+        assert!(responses.next().is_none());
+    }
+
+    #[test]
+    fn persistent_overload_stops_after_three_attempts_and_reports_limiter() {
+        let mut calls = 0;
+        let mut delays = Vec::new();
+        let result: Result<SearchResponse, _> = request_with_retries(
+            || {
+                calls += 1;
+                Ok(response(503, None))
+            },
+            |delay| delays.push(delay),
+        );
+        let error = result.err().unwrap();
+        assert_eq!(calls, 3);
+        assert_eq!(delays, vec![Duration::from_secs(2), Duration::from_secs(4)]);
+        assert!(error.contains("search-shed"));
+        assert!(error.contains("cover.jpg"));
+    }
+
+    #[test]
+    fn permanent_errors_and_long_server_waits_are_not_retried() {
+        for (status, after) in [
+            (404, None),
+            (503, Some("120")),
+            (429, Some("Wed, 02 Dec 2026 20:00:00 GMT")),
+        ] {
+            let mut calls = 0;
+            let result: Result<SearchResponse, _> = request_with_retries(
+                || {
+                    calls += 1;
+                    Ok(response(status, after))
+                },
+                |_| panic!("must not retry"),
+            );
+            assert!(result.is_err());
+            assert_eq!(calls, 1);
+        }
+    }
 
     #[test]
     fn encodes_a_musicbrainz_search_query() {
