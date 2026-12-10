@@ -164,7 +164,7 @@ fn request_with_retries<T: DeserializeOwned>(
         if let Some(after) = response.retry_after {
             message.push_str(&format!(" Retry-After: {after}."));
         }
-        message.push_str(" Try later. For artwork, place cover.jpg or cover.png in the album folder and press a to bypass online lookup.");
+        message.push_str(" Try later. For artwork, place a JPEG or PNG in the album folder and press a to bypass online lookup.");
         return Err(message);
     }
     unreachable!("the final attempt always returns")
@@ -290,7 +290,7 @@ pub fn artwork_release(title: &str, artist: &str) -> Result<String, String> {
         .and_then(|release| release.id)
         .filter(|id| id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
         .ok_or_else(|| {
-            "No exact artist/title match; place cover.jpg in the album directory.".into()
+            "No exact artist/title match; place a JPEG or PNG in the album directory.".into()
         })
 }
 
@@ -372,7 +372,7 @@ mod tests {
         assert_eq!(calls, 3);
         assert_eq!(delays, vec![Duration::from_secs(2), Duration::from_secs(4)]);
         assert!(error.contains("search-shed"));
-        assert!(error.contains("cover.jpg"));
+        assert!(error.contains("album folder"));
     }
 
     #[test]

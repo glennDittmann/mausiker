@@ -29,9 +29,15 @@ const MIN_EDGE: u32 = 500;
 #[derive(Debug)]
 pub struct Cover {
     pub bytes: Vec<u8>,
-    pub image: DynamicImage,
     pub source: String,
 }
+
+impl Cover {
+    pub fn preview(&self) -> Result<DynamicImage, String> {
+        decode(&self.bytes)
+    }
+}
+
 pub struct Plan {
     pub title: String,
     pub cover: Cover,
@@ -99,10 +105,8 @@ fn normalize(bytes: Vec<u8>, source: String) -> Result<Cover, String> {
     if best.len() > 1024 * 1024 {
         return Err("Optimized cover exceeds 1 MiB".into());
     }
-    let image = decode(&best)?;
     Ok(Cover {
         bytes: best,
-        image,
         source,
     })
 }
@@ -164,22 +168,19 @@ fn local_cover(track: &Track) -> Result<Option<Cover>, String> {
             return normalize(bytes, format!("Embedded: {}", path.display())).map(Some);
         }
     }
-    for name in ["cover", "cover-art", "folder", "front"] {
-        for extension in ["jpg", "jpeg", "png"] {
-            if let Some(path) = paths.iter().find(|p| {
-                p.file_name().is_some_and(|n| {
-                    n.to_string_lossy()
-                        .eq_ignore_ascii_case(&format!("{name}.{extension}"))
-                })
-            }) {
-                let mut bytes = Vec::new();
-                File::open(path)
-                    .map_err(err)?
-                    .take(MAX_IMAGE + 1)
-                    .read_to_end(&mut bytes)
-                    .map_err(err)?;
-                return normalize(bytes, format!("Local: {}", path.display())).map(Some);
-            }
+    for extensions in [&["jpg", "jpeg"][..], &["png"][..]] {
+        if let Some(path) = paths.iter().find(|path| {
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| extensions.iter().any(|e| ext.eq_ignore_ascii_case(e)))
+        }) {
+            let mut bytes = Vec::new();
+            File::open(path)
+                .map_err(err)?
+                .take(MAX_IMAGE + 1)
+                .read_to_end(&mut bytes)
+                .map_err(err)?;
+            return normalize(bytes, format!("Local: {}", path.display())).map(Some);
         }
     }
     Ok(None)
@@ -486,10 +487,12 @@ mod tests {
     #[test]
     fn image_size_aspect_ratio_and_small_sources_are_preserved() {
         let cover = normalize(png(2000, 1600), "test".into()).unwrap();
-        assert_eq!((cover.image.width(), cover.image.height()), (1000, 800));
+        let image = cover.preview().unwrap();
+        assert_eq!((image.width(), image.height()), (1000, 800));
         let bytes = png(1000, 917);
         let cover = normalize(bytes.clone(), "test".into()).unwrap();
-        assert_eq!((cover.image.width(), cover.image.height()), (1000, 917));
+        let image = cover.preview().unwrap();
+        assert_eq!((image.width(), image.height()), (1000, 917));
         assert!(cover.bytes.len() <= bytes.len());
         assert!(
             normalize(png(200, 202), "small.jpg".into())
@@ -566,6 +569,19 @@ mod tests {
         let mut different = track.clone();
         different.path = fixture.0.join("other/two.m4a");
         assert!(prepare(vec![track, different]).is_err());
+    }
+
+    #[test]
+    fn previews_first_jpeg_by_filename_without_requiring_a_cover_name() {
+        let fixture = Fixture::new();
+        let track = library::read_track(&fixture.track("one.m4a")).unwrap();
+        let cover = fixture.0.join("Album booklet 01.JpG");
+        DynamicImage::new_rgb8(500, 500).save(&cover).unwrap();
+        for name in [".hidden.jpg", "00.png", "Z.jpeg"] {
+            fs::write(fixture.0.join(name), b"must not be selected").unwrap();
+        }
+        let plan = prepare(vec![track]).unwrap();
+        assert_eq!(plan.cover.source, format!("Local: {}", cover.display()));
     }
 
     #[test]

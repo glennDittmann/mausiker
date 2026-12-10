@@ -20,6 +20,9 @@ use ratatui::{
     text::Line,
     widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState},
 };
+use ratatui_image::{
+    FilterType, Resize, StatefulImage, picker::Picker, protocol::StatefulProtocol,
+};
 
 use crate::{
     artwork,
@@ -535,16 +538,33 @@ fn write_editor_metadata(
     )
 }
 
+struct ArtworkPreview {
+    plan: artwork::Plan,
+    dimensions: (u32, u32),
+    image: StatefulProtocol,
+}
+
+impl ArtworkPreview {
+    fn new(plan: artwork::Plan, picker: &Picker) -> Result<Self, String> {
+        let image = plan.cover.preview()?;
+        Ok(Self {
+            plan,
+            dimensions: (image.width(), image.height()),
+            image: picker.new_resize_protocol(image),
+        })
+    }
+}
+
 enum ArtworkDialog {
     Loading,
-    Ready(artwork::Plan),
+    Ready(Box<ArtworkPreview>),
     Writing,
     Message(Vec<String>),
 }
 
 struct App {
     artwork_dialog: Option<ArtworkDialog>,
-    artwork_receiver: Option<Receiver<Result<artwork::Plan, String>>>,
+    artwork_receiver: Option<Receiver<Result<ArtworkPreview, String>>>,
     artwork_write_receiver: Option<Receiver<Vec<String>>>,
     artwork_scroll: usize,
     artwork_scroll_max: usize,
@@ -583,6 +603,7 @@ struct App {
 }
 
 pub fn run(terminal: &mut DefaultTerminal, root: PathBuf) -> io::Result<()> {
+    let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
     let mut app = App::scan(root);
     execute!(io::stdout(), SetCursorStyle::BlinkingBar)?;
     let result = (|| {
@@ -664,7 +685,7 @@ pub fn run(terminal: &mut DefaultTerminal, root: PathBuf) -> io::Result<()> {
                     KeyCode::Char('r') => app.rename_selected(),
                     KeyCode::Char('i') => app.open_path_inspector(),
                     KeyCode::Char('m') => app.open_musicbrainz_comparison(),
-                    KeyCode::Char('a') => app.open_artwork(),
+                    KeyCode::Char('a') => app.open_artwork(&picker),
                     KeyCode::Char('v') => app.toggle_view(),
                     KeyCode::Char('f') => app.open_filter_menu(),
                     KeyCode::Char('c') => app.enqueue_selected(),
@@ -1109,13 +1130,16 @@ impl App {
         });
     }
 
-    fn open_artwork(&mut self) {
+    fn open_artwork(&mut self, picker: &Picker) {
         let Some(tracks) = self.selected_tracks() else {
             return;
         };
         let (sender, receiver) = mpsc::channel();
+        let picker = picker.clone();
         thread::spawn(move || {
-            let _ = sender.send(artwork::prepare(tracks));
+            let result =
+                artwork::prepare(tracks).and_then(|plan| ArtworkPreview::new(plan, &picker));
+            let _ = sender.send(result);
         });
         self.artwork_receiver = Some(receiver);
         self.artwork_scroll = 0;
@@ -1128,7 +1152,7 @@ impl App {
                 Ok(result) => {
                     self.artwork_receiver = None;
                     self.artwork_dialog = Some(match result {
-                        Ok(plan) => ArtworkDialog::Ready(plan),
+                        Ok(preview) => ArtworkDialog::Ready(Box::new(preview)),
                         Err(error) => {
                             ArtworkDialog::Message(error.lines().map(str::to_owned).collect())
                         }
@@ -1177,9 +1201,10 @@ impl App {
                 self.artwork_scroll = self.artwork_scroll.saturating_sub(1)
             }
             KeyCode::Char('y') if matches!(self.artwork_dialog, Some(ArtworkDialog::Ready(_))) => {
-                let Some(ArtworkDialog::Ready(plan)) = self.artwork_dialog.take() else {
+                let Some(ArtworkDialog::Ready(preview)) = self.artwork_dialog.take() else {
                     return;
                 };
+                let plan = preview.plan;
                 self.stop_playback();
                 let (sender, receiver) = mpsc::channel();
                 thread::spawn(move || {
@@ -2862,7 +2887,7 @@ fn render(frame: &mut Frame, app: &mut App) {
     if let Some(paths) = &app.path_inspector {
         render_path_inspector(frame, paths);
     }
-    if let Some(dialog) = &app.artwork_dialog {
+    if let Some(dialog) = &mut app.artwork_dialog {
         app.artwork_scroll_max = render_artwork(frame, dialog, app.artwork_scroll);
     }
     if let Some(comparison) = &app.musicbrainz_comparison {
@@ -2898,13 +2923,14 @@ fn overlay_block(title: &str) -> Block<'static> {
         .title(title.to_owned())
 }
 
-fn render_artwork(frame: &mut Frame, dialog: &ArtworkDialog, scroll: usize) -> usize {
+fn render_artwork(frame: &mut Frame, dialog: &mut ArtworkDialog, scroll: usize) -> usize {
     let area = frame.area();
     frame.render_widget(Clear, area);
     let block = overlay_block(" Album artwork ");
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let rows = Layout::vertical([Constraint::Min(0), Constraint::Length(2)]).split(inner);
+    let mut text_area = rows[0];
     let (lines, footer) = match dialog {
         ArtworkDialog::Loading => (
             vec![Line::raw(
@@ -2920,14 +2946,24 @@ fn render_artwork(frame: &mut Frame, dialog: &ArtworkDialog, scroll: usize) -> u
             lines.iter().cloned().map(Line::raw).collect(),
             "↑/↓ scroll · Esc close",
         ),
-        ArtworkDialog::Ready(plan) => {
+        ArtworkDialog::Ready(preview) => {
+            let columns = Layout::horizontal([Constraint::Percentage(30), Constraint::Fill(1)])
+                .spacing(1)
+                .split(rows[0]);
+            frame.render_stateful_widget(
+                StatefulImage::default().resize(Resize::Fit(Some(FilterType::Triangle))),
+                columns[0],
+                &mut preview.image,
+            );
+            text_area = columns[1];
+            let plan = &preview.plan;
             let mut lines = vec![
                 Line::raw(plan.title.clone()),
                 Line::raw(plan.cover.source.clone()),
                 Line::raw(format!(
                     "{} × {} px · {} KiB per track · {} to embed · {} skipped",
-                    plan.cover.image.width(),
-                    plan.cover.image.height(),
+                    preview.dimensions.0,
+                    preview.dimensions.1,
                     plan.cover.bytes.len().div_ceil(1024),
                     plan.ready.len(),
                     plan.skipped.len()
@@ -2949,34 +2985,6 @@ fn render_artwork(frame: &mut Frame, dialog: &ArtworkDialog, scroll: usize) -> u
             );
             (lines, "↑/↓ scroll · y embed in listed tracks · Esc cancel")
         }
-    };
-    let columns =
-        Layout::horizontal([Constraint::Percentage(30), Constraint::Percentage(70)]).split(rows[0]);
-    let text_area = if let ArtworkDialog::Ready(plan) = dialog {
-        let width = columns[0].width.saturating_sub(2) as u32;
-        let height = columns[0].height as u32 * 2;
-        if width > 0 && height > 0 {
-            let thumb = plan.cover.image.thumbnail(width, height).to_rgb8();
-            let mut art_lines = Vec::new();
-            for y in (0..thumb.height()).step_by(2) {
-                let mut spans = Vec::new();
-                for x in 0..thumb.width() {
-                    let top = thumb.get_pixel(x, y).0;
-                    let bottom = thumb.get_pixel(x, (y + 1).min(thumb.height() - 1)).0;
-                    spans.push(ratatui::text::Span::styled(
-                        "▀",
-                        Style::default()
-                            .fg(Color::Rgb(top[0], top[1], top[2]))
-                            .bg(Color::Rgb(bottom[0], bottom[1], bottom[2])),
-                    ));
-                }
-                art_lines.push(Line::from(spans));
-            }
-            frame.render_widget(Paragraph::new(art_lines), columns[0]);
-        }
-        columns[1]
-    } else {
-        rows[0]
     };
     let paragraph = Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false });
     let max_scroll = paragraph
@@ -4003,20 +4011,26 @@ mod tests {
         let plan = artwork::Plan {
             title: "Test artist — Test album".into(),
             cover: artwork::Cover {
-                bytes: vec![],
-                image: image::DynamicImage::new_rgb8(80, 80),
+                bytes: {
+                    let mut jpeg = Vec::new();
+                    image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+                        .encode_image(&image::DynamicImage::new_rgb8(80, 80))
+                        .unwrap();
+                    jpeg
+                },
                 source: "Local: /example/cover.jpg".into(),
             },
             ready: vec![(PathBuf::from("/example/one.m4a"), [0; 32])],
             skipped: vec!["/example/two.m4a: existing artwork preserved".into()],
         };
         let mut app = App::from_tracks(PathBuf::from("/example"), vec![], 0);
-        app.artwork_dialog = Some(ArtworkDialog::Ready(plan));
+        let preview = ArtworkPreview::new(plan, &Picker::halfblocks()).unwrap();
+        app.artwork_dialog = Some(ArtworkDialog::Ready(Box::new(preview)));
         for (width, height) in [(100, 24), (30, 10), (1, 1)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal
                 .draw(|frame| {
-                    render_artwork(frame, app.artwork_dialog.as_ref().unwrap(), 0);
+                    render_artwork(frame, app.artwork_dialog.as_mut().unwrap(), 0);
                 })
                 .unwrap();
             if width == 100 {
