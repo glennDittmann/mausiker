@@ -2968,11 +2968,19 @@ fn render_artwork(frame: &mut Frame, dialog: &mut ArtworkDialog, scroll: usize) 
                     plan.ready.len(),
                     plan.skipped.len()
                 )),
+            ];
+            if preview.dimensions.0.min(preview.dimensions.1) < 500 {
+                lines.push(Line::styled(
+                    "Warning: under 500 px on one or both sides. May look soft when enlarged.",
+                    Style::default().fg(Color::Yellow),
+                ));
+            }
+            lines.extend([
                 Line::raw(
                     "Confirm that this is the correct release/cover. Existing artwork is preserved.",
                 ),
                 Line::raw(""),
-            ];
+            ]);
             lines.extend(
                 plan.ready
                     .iter()
@@ -4042,6 +4050,7 @@ mod tests {
                     .map(|cell| cell.symbol())
                     .collect::<String>();
                 assert!(content.contains("y embed"));
+                assert!(content.contains("Warning: under 500 px"));
                 assert!(content.contains("Local:"));
                 assert!(content.contains("one.m4a"));
             }

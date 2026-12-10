@@ -95,7 +95,7 @@ The preview shows the artwork, source, dimensions, size per track, affected path
 
 If the preview is blank in Ghostty, check that `NO_COLOR` is unset. The Kitty protocol uses terminal colors to identify the image to display.
 
-Covers are reduced to at most 1000 pixels on the longest edge, preserving aspect ratio without upscaling. Mausiker chooses the smallest of the source file (when no resize is needed), PNG, and quality-88 JPEG. Sources smaller than 500 pixels on either side are rejected with a filename and size; resizing cannot restore missing detail. Inputs are limited to 8 MiB with bounded image decoding; embedded images are limited to 1 MiB.
+Covers are reduced to at most 1000 pixels on the longest edge, preserving aspect ratio without upscaling. Mausiker chooses the smallest of the source file (when no resize is needed), PNG, and quality-88 JPEG. If either side of the resulting cover is under 500 pixels, the preview warns that it may look soft when enlarged. Press `y` to embed it anyway. Inputs are limited to 8 MiB with bounded image decoding; embedded images are limited to 1 MiB.
 
 Each track gets its own standard MP4 `covr` image, so artwork travels with individual files. Audio is not re-encoded. Before replacing a track, Mausiker writes a temporary copy in the same directory, verifies the cover, audio properties, and a SHA-256 hash of the compressed media payload, and checks that the original has not changed since preview. Each track is committed separately; the result dialog reports successes and failures. Existing partial files are never overwritten.
 

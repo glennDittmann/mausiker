@@ -24,7 +24,6 @@ use std::{
 
 const MAX_IMAGE: u64 = 8 * 1024 * 1024;
 const TARGET_EDGE: u32 = 1000;
-const MIN_EDGE: u32 = 500;
 
 #[derive(Debug)]
 pub struct Cover {
@@ -65,13 +64,6 @@ fn decode(bytes: &[u8]) -> Result<DynamicImage, String> {
 
 fn normalize(bytes: Vec<u8>, source: String) -> Result<Cover, String> {
     let original = decode(&bytes)?;
-    if original.width().min(original.height()) < MIN_EDGE {
-        return Err(format!(
-            "Cover from {source} is only {} × {} pixels; use artwork at least {MIN_EDGE} pixels on each side so it remains sharp in music players",
-            original.width(),
-            original.height()
-        ));
-    }
     // Never upscale; Lanczos preserves lettering when reducing large artwork.
     let image = if original.width().max(original.height()) > TARGET_EDGE {
         original.resize(TARGET_EDGE, TARGET_EDGE, FilterType::Lanczos3)
@@ -494,11 +486,9 @@ mod tests {
         let image = cover.preview().unwrap();
         assert_eq!((image.width(), image.height()), (1000, 917));
         assert!(cover.bytes.len() <= bytes.len());
-        assert!(
-            normalize(png(200, 202), "small.jpg".into())
-                .unwrap_err()
-                .contains("only 200 × 202")
-        );
+        let small = normalize(png(200, 202), "test".into()).unwrap();
+        let image = small.preview().unwrap();
+        assert_eq!((image.width(), image.height()), (200, 202));
         assert!(normalize(b"not an image".to_vec(), "test".into()).is_err());
         assert!(decode(&vec![0; MAX_IMAGE as usize + 1]).is_err());
     }
@@ -585,7 +575,7 @@ mod tests {
     }
 
     #[test]
-    fn reports_small_cover_art_file_before_online_lookup() {
+    fn embeds_small_local_jpeg_without_upscaling() {
         let fixture = Fixture::new();
         let path = fixture.track("one.m4a");
         fs::write(fixture.0.join("cover-art.jpg"), {
@@ -596,11 +586,10 @@ mod tests {
             bytes
         })
         .unwrap();
-        let error = prepare(vec![library::read_track(&path).unwrap()])
-            .err()
-            .unwrap();
-        assert!(error.contains("cover-art.jpg"));
-        assert!(error.contains("200 × 202"));
+        let plan = prepare(vec![library::read_track(&path).unwrap()]).unwrap();
+        apply(plan);
+        let image = decode(&embedded(&path).unwrap().unwrap()).unwrap();
+        assert_eq!((image.width(), image.height()), (200, 202));
     }
 
     #[test]
