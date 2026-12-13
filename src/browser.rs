@@ -9,8 +9,9 @@ use std::{
 };
 
 use crossterm::{
+    clipboard::CopyToClipboard,
     cursor::SetCursorStyle,
-    event::{self, KeyCode, KeyModifiers},
+    event::{self, DisableBracketedPaste, EnableBracketedPaste, KeyCode, KeyEvent, KeyModifiers},
     execute,
 };
 use ratatui::{
@@ -376,11 +377,15 @@ impl MetadataEditor {
             (self.active_field as isize + direction).rem_euclid(field_count) as usize;
     }
 
-    fn insert(&mut self, character: char) {
+    fn insert(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
         let field = self.active_field;
         let cursor = self.cursor_positions[field];
-        self.values[field].insert(cursor, character);
-        self.cursor_positions[field] += character.len_utf8();
+        self.values[field].insert_str(cursor, text);
+        self.cursor_positions[field] += text.len();
+        self.validation_error = None;
     }
 
     fn move_cursor_left(&mut self) {
@@ -445,6 +450,28 @@ fn metadata_editor(target: EditorTarget, values: Vec<String>) -> MetadataEditor 
         cursor_positions,
         validation_error: None,
     }
+}
+
+fn single_line_paste(text: String) -> String {
+    let is_separator = |c| matches!(c, '\r' | '\n' | '\t' | '\u{85}' | '\u{2028}' | '\u{2029}');
+    if !text.contains(|c: char| c.is_control() || is_separator(c)) {
+        return text;
+    }
+
+    let mut line = String::with_capacity(text.len());
+    let mut separator = false;
+    for c in text.chars() {
+        if is_separator(c) {
+            separator = !line.is_empty();
+        } else if !c.is_control() {
+            if separator && !line.ends_with(' ') && c != ' ' {
+                line.push(' ');
+            }
+            separator = false;
+            line.push(c);
+        }
+    }
+    line
 }
 
 fn optional_number(number: Option<u32>) -> String {
@@ -605,8 +632,12 @@ struct App {
 pub fn run(terminal: &mut DefaultTerminal, root: PathBuf) -> io::Result<()> {
     let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
     let mut app = App::scan(root);
-    execute!(io::stdout(), SetCursorStyle::BlinkingBar)?;
     let result = (|| {
+        execute!(
+            io::stdout(),
+            SetCursorStyle::BlinkingBar,
+            EnableBracketedPaste
+        )?;
         loop {
             app.refresh_playback();
             app.refresh_conversion();
@@ -616,7 +647,12 @@ pub fn run(terminal: &mut DefaultTerminal, root: PathBuf) -> io::Result<()> {
             if !event::poll(Duration::from_millis(200))? {
                 continue;
             }
-            if let event::Event::Key(key) = event::read()? {
+            let input = event::read()?;
+            if let event::Event::Paste(text) = input {
+                app.handle_paste(text);
+                continue;
+            }
+            if let event::Event::Key(key) = input {
                 if !key.is_press() {
                     continue;
                 }
@@ -653,7 +689,7 @@ pub fn run(terminal: &mut DefaultTerminal, root: PathBuf) -> io::Result<()> {
                     continue;
                 }
                 if app.editor.is_some() {
-                    app.handle_editor_key(key.code);
+                    app.handle_editor_key(key);
                     continue;
                 }
                 if app.path_inspector.is_some() {
@@ -704,7 +740,11 @@ pub fn run(terminal: &mut DefaultTerminal, root: PathBuf) -> io::Result<()> {
             }
         }
     })();
-    let _ = execute!(io::stdout(), SetCursorStyle::DefaultUserShape);
+    let _ = execute!(
+        io::stdout(),
+        DisableBracketedPaste,
+        SetCursorStyle::DefaultUserShape
+    );
     result
 }
 
@@ -1796,16 +1836,31 @@ impl App {
         self.editor = Some(editor);
     }
 
-    fn handle_editor_key(&mut self, key: KeyCode) {
-        if key == KeyCode::Enter {
+    fn handle_paste(&mut self, text: String) {
+        if let Some(editor) = &mut self.editor {
+            editor.insert(&single_line_paste(text));
+        } else if let Some(search) = &mut self.search_input {
+            search.push_str(&single_line_paste(text));
+        }
+    }
+
+    fn handle_editor_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Enter {
             self.save_editor();
             return;
         }
         let editor = self.editor.as_mut().expect("editor is active");
-        match key {
-            KeyCode::Char(character) => {
-                editor.insert(character);
-                editor.validation_error = None;
+        match key.code {
+            KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
+                let value = editor.values[editor.active_field].as_str();
+                if let Err(error) =
+                    execute!(io::stdout(), CopyToClipboard::to_clipboard_from(value))
+                {
+                    editor.validation_error = Some(format!("Could not copy field: {error}"));
+                }
+            }
+            KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                editor.insert(character.encode_utf8(&mut [0; 4]));
             }
             KeyCode::Backspace => {
                 editor.backspace();
@@ -3395,6 +3450,7 @@ fn render_editor(frame: &mut Frame, editor: &MetadataEditor) {
     let date_is_valid = library::is_valid_release_date(editor.release_date());
     let mut lines = vec![
         Line::raw("←/→ move cursor · Tab/↑/↓ switch field · Enter save · Esc cancel"),
+        Line::raw("Ctrl+C copy field · Paste with your terminal shortcut"),
         Line::raw(""),
     ];
     for (index, (label, value)) in editor.labels().iter().zip(&editor.values).enumerate() {
@@ -3439,7 +3495,7 @@ fn render_editor(frame: &mut Frame, editor: &MetadataEditor) {
     let cursor_prefix = format!("> {active_label}: {}", &active_value[..editor.cursor()]);
     let cursor_column = Line::raw(cursor_prefix).width() as u16;
     let cursor_x = popup.x + 1 + cursor_column;
-    let cursor_y = popup.y + 3 + editor.active_field as u16;
+    let cursor_y = popup.y + 4 + editor.active_field as u16;
     if cursor_x < popup.x + popup.width - 1 && cursor_y < popup.y + popup.height - 1 {
         frame.set_cursor_position((cursor_x, cursor_y));
     }
@@ -4563,12 +4619,34 @@ mod tests {
 
         editor.move_cursor_left();
         editor.move_cursor_left();
-        editor.insert('!');
+        editor.insert("!");
         editor.backspace();
         editor.delete();
 
         assert_eq!(editor.values[0], "Beyoné");
         assert_eq!(editor.cursor(), "Beyon".len());
+    }
+
+    #[test]
+    fn metadata_paste_inserts_single_line_unicode_into_the_focused_field() {
+        let mut app = App::from_tracks(
+            PathBuf::new(),
+            vec![track("Song", "Artist", "Artist", "Beyoncé", 1)],
+            0,
+        );
+        app.open_editor();
+        app.handle_editor_key(KeyCode::Tab.into());
+        app.handle_editor_key(KeyCode::Left.into());
+        app.handle_editor_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
+
+        app.handle_paste("\r\nø\r\n\x07Ø\tå\n".into());
+        app.handle_editor_key(KeyCode::Backspace.into());
+        app.handle_editor_key(KeyCode::Char('!').into());
+
+        let editor = app.editor.as_ref().unwrap();
+        assert_eq!(editor.value("Album"), Some("Beyoncø Ø !é"));
+        assert_eq!(editor.value("Album artist"), Some("Artist"));
+        assert_eq!(editor.value("Genre"), Some("Hip-Hop"));
     }
 
     #[test]
