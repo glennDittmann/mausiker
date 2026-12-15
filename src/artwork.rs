@@ -42,6 +42,29 @@ pub struct Plan {
     pub cover: Cover,
     pub ready: Vec<(PathBuf, [u8; 32])>,
     pub skipped: Vec<String>,
+    pub local_image: Option<LocalImage>,
+}
+
+enum LocalCoverSource {
+    Embedded(PathBuf),
+    Image(PathBuf),
+}
+
+pub struct LocalImage {
+    path: PathBuf,
+    hash: [u8; 32],
+}
+
+impl LocalImage {
+    fn remove_if_unchanged(&self) -> Result<(), String> {
+        let path = &self.path;
+        if !fs::symlink_metadata(path).map_err(err)?.is_file()
+            || hash_reader(File::open(path).map_err(err)?.take(MAX_IMAGE + 1))? != self.hash
+        {
+            return Err("image changed since preview".into());
+        }
+        fs::remove_file(path).map_err(err)
+    }
 }
 
 fn decode(bytes: &[u8]) -> Result<DynamicImage, String> {
@@ -62,7 +85,7 @@ fn decode(bytes: &[u8]) -> Result<DynamicImage, String> {
     reader.decode().map_err(err)
 }
 
-fn normalize(bytes: Vec<u8>, source: String) -> Result<Cover, String> {
+fn normalize(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
     let original = decode(&bytes)?;
     // Never upscale; Lanczos preserves lettering when reducing large artwork.
     let image = if original.width().max(original.height()) > TARGET_EDGE {
@@ -97,10 +120,7 @@ fn normalize(bytes: Vec<u8>, source: String) -> Result<Cover, String> {
     if best.len() > 1024 * 1024 {
         return Err("Optimized cover exceeds 1 MiB".into());
     }
-    Ok(Cover {
-        bytes: best,
-        source,
-    })
+    Ok(best)
 }
 
 fn err(error: impl std::fmt::Display) -> String {
@@ -133,7 +153,7 @@ fn any_art(path: &Path) -> Result<bool, String> {
         .any(|tag| !tag.pictures().is_empty()))
 }
 
-fn local_cover(track: &Track) -> Result<Option<Cover>, String> {
+fn local_cover(track: &Track) -> Result<Option<(Vec<u8>, LocalCoverSource)>, String> {
     let parent = track.path.parent().ok_or("Track has no directory")?;
     let mut paths: Vec<_> = fs::read_dir(parent)
         .map_err(err)?
@@ -143,7 +163,7 @@ fn local_cover(track: &Track) -> Result<Option<Cover>, String> {
         .map(|e| e.path())
         .collect();
     paths.sort();
-    for path in &paths {
+    for (index, path) in paths.iter().enumerate() {
         if !matches!(
             path.extension()
                 .and_then(|e| e.to_str())
@@ -157,22 +177,26 @@ fn local_cover(track: &Track) -> Result<Option<Cover>, String> {
             && same_album(track, &other)
             && let Some(bytes) = embedded(path)?
         {
-            return normalize(bytes, format!("Embedded: {}", path.display())).map(Some);
+            return Ok(Some((
+                bytes,
+                LocalCoverSource::Embedded(paths.swap_remove(index)),
+            )));
         }
     }
     for extensions in [&["jpg", "jpeg"][..], &["png"][..]] {
-        if let Some(path) = paths.iter().find(|path| {
+        if let Some(index) = paths.iter().position(|path| {
             path.extension()
                 .and_then(|ext| ext.to_str())
                 .is_some_and(|ext| extensions.iter().any(|e| ext.eq_ignore_ascii_case(e)))
         }) {
+            let path = paths.swap_remove(index);
             let mut bytes = Vec::new();
-            File::open(path)
+            File::open(&path)
                 .map_err(err)?
                 .take(MAX_IMAGE + 1)
                 .read_to_end(&mut bytes)
                 .map_err(err)?;
-            return normalize(bytes, format!("Local: {}", path.display())).map(Some);
+            return Ok(Some((bytes, LocalCoverSource::Image(path))));
         }
     }
     Ok(None)
@@ -207,8 +231,15 @@ pub fn prepare(tracks: Vec<Track>) -> Result<Plan, String> {
             skipped.join("\n")
         ));
     }
-    let cover = match local_cover(first)? {
-        Some(cover) => cover,
+    let (bytes, source, local_image) = match local_cover(first)? {
+        Some((bytes, LocalCoverSource::Embedded(path))) => {
+            (bytes, format!("Embedded: {}", path.display()), None)
+        }
+        Some((bytes, LocalCoverSource::Image(path))) => {
+            let source = format!("Local: {}", path.display());
+            let hash = Sha256::digest(&bytes).into();
+            (bytes, source, Some(LocalImage { path, hash }))
+        }
         None => {
             if first.album == "Unknown album" || first.album_artist == "Unknown artist" {
                 return Err("Set album and album artist before looking up artwork".into());
@@ -232,26 +263,34 @@ pub fn prepare(tracks: Vec<Track>) -> Result<Plan, String> {
                 .limit(MAX_IMAGE)
                 .read_to_vec()
                 .map_err(err)?;
-            normalize(
+            (
                 bytes,
                 format!("Cover Art Archive: https://musicbrainz.org/release/{id}"),
-            )?
+                None,
+            )
         }
     };
     Ok(Plan {
         title: format!("{} — {}", first.album_artist, first.album),
-        cover,
+        cover: Cover {
+            bytes: normalize(bytes)?,
+            source,
+        },
         ready,
         skipped,
+        local_image,
     })
 }
 
 fn file_hash(path: &Path) -> Result<[u8; 32], String> {
-    let mut file = File::open(path).map_err(err)?;
+    hash_reader(File::open(path).map_err(err)?)
+}
+
+fn hash_reader(mut reader: impl Read) -> Result<[u8; 32], String> {
     let mut hash = Sha256::new();
     let mut buffer = [0; 65536];
     loop {
-        let n = file.read(&mut buffer).map_err(err)?;
+        let n = reader.read(&mut buffer).map_err(err)?;
         if n == 0 {
             break;
         }
@@ -302,14 +341,14 @@ fn media_hash(path: &Path) -> Result<[u8; 32], String> {
     Ok(hash.finalize().into())
 }
 
-fn write_cover(path: &Path, cover: &Cover) -> Result<(), String> {
+fn write_cover(path: &Path, cover: &[u8]) -> Result<(), String> {
     let mut file = File::open(path).map_err(err)?;
     let mp4 = Mp4File::read_from(&mut file, ParseOptions::new()).map_err(err)?;
     let mut tag = mp4.ilst().cloned().unwrap_or_else(Ilst::new);
     if tag.pictures().is_some_and(|mut p| p.next().is_some()) {
         return Err("Artwork already exists; preserving it".into());
     }
-    let picture = Picture::from_reader(&mut Cursor::new(&cover.bytes)).map_err(err)?;
+    let picture = Picture::from_reader(&mut Cursor::new(cover)).map_err(err)?;
     tag.insert_picture(picture);
     tag.save_to_path(path, WriteOptions::default())
         .map_err(err)?;
@@ -320,7 +359,7 @@ fn write_cover(path: &Path, cover: &Cover) -> Result<(), String> {
     if verified_tag != mp4.ilst().cloned().unwrap_or_else(Ilst::new) {
         return Err("Non-artwork metadata changed during embedding".into());
     }
-    if embedded(path)?.as_deref() != Some(cover.bytes.as_slice()) {
+    if embedded(path)?.as_deref() != Some(cover) {
         return Err("Written cover failed verification".into());
     }
     Ok(())
@@ -328,18 +367,33 @@ fn write_cover(path: &Path, cover: &Cover) -> Result<(), String> {
 
 pub fn apply(plan: Plan) -> Vec<String> {
     let mut results = Vec::new();
+    let mut all_embedded = true;
     for (path, expected) in plan.ready {
-        let result = embed(&path, &expected, &plan.cover);
+        let result = embed(&path, &expected, &plan.cover.bytes);
         results.push(match result {
             Ok(()) => format!("Embedded: {}", path.display()),
-            Err(e) => format!("Failed: {}: {e}", path.display()),
+            Err(e) => {
+                all_embedded = false;
+                format!("Failed: {}: {e}", path.display())
+            }
         });
     }
     results.extend(plan.skipped.into_iter().map(|s| format!("Skipped: {s}")));
+    if let Some(image) = plan.local_image {
+        let path = image.path.display();
+        results.push(if all_embedded {
+            match image.remove_if_unchanged() {
+                Ok(()) => format!("Deleted source image: {path}"),
+                Err(error) => format!("Could not delete source image: {path}: {error}"),
+            }
+        } else {
+            format!("Kept source image after embedding failure: {path}")
+        });
+    }
     results
 }
 
-fn embed(path: &Path, expected: &[u8; 32], cover: &Cover) -> Result<(), String> {
+fn embed(path: &Path, expected: &[u8; 32], cover: &[u8]) -> Result<(), String> {
     let metadata = fs::symlink_metadata(path).map_err(err)?;
     if !metadata.file_type().is_file() {
         return Err("Only regular files can be updated".into());
@@ -399,7 +453,8 @@ pub fn fill_conversion(source: &Path, temporary: &Path) -> Result<(), String> {
         return Ok(());
     }
     let track = library::read_track(source).map_err(err)?;
-    if let Some(cover) = local_cover(&track)? {
+    if let Some((bytes, _)) = local_cover(&track)? {
+        let cover = normalize(bytes)?;
         let before = media_hash(temporary)?;
         write_cover(temporary, &cover)?;
         if before != media_hash(temporary)? {
@@ -478,18 +533,16 @@ mod tests {
 
     #[test]
     fn image_size_aspect_ratio_and_small_sources_are_preserved() {
-        let cover = normalize(png(2000, 1600), "test".into()).unwrap();
-        let image = cover.preview().unwrap();
+        let image = decode(&normalize(png(2000, 1600)).unwrap()).unwrap();
         assert_eq!((image.width(), image.height()), (1000, 800));
         let bytes = png(1000, 917);
-        let cover = normalize(bytes.clone(), "test".into()).unwrap();
-        let image = cover.preview().unwrap();
+        let cover = normalize(bytes.clone()).unwrap();
+        let image = decode(&cover).unwrap();
         assert_eq!((image.width(), image.height()), (1000, 917));
-        assert!(cover.bytes.len() <= bytes.len());
-        let small = normalize(png(200, 202), "test".into()).unwrap();
-        let image = small.preview().unwrap();
+        assert!(cover.len() <= bytes.len());
+        let image = decode(&normalize(png(200, 202)).unwrap()).unwrap();
         assert_eq!((image.width(), image.height()), (200, 202));
-        assert!(normalize(b"not an image".to_vec(), "test".into()).is_err());
+        assert!(normalize(b"not an image".to_vec()).is_err());
         assert!(decode(&vec![0; MAX_IMAGE as usize + 1]).is_err());
     }
 
@@ -500,9 +553,9 @@ mod tests {
         let before = library::read_track(&path).unwrap();
         assert!(!before.has_embedded_artwork);
         let audio = media_hash(&path).unwrap();
-        let cover = normalize(png(1200, 1200), "test".into()).unwrap();
+        let cover = normalize(png(1200, 1200)).unwrap();
         embed(&path, &file_hash(&path).unwrap(), &cover).unwrap();
-        assert_eq!(embedded(&path).unwrap().unwrap(), cover.bytes);
+        assert_eq!(embedded(&path).unwrap().unwrap(), cover);
         assert_eq!(media_hash(&path).unwrap(), audio);
         let after = library::read_track(&path).unwrap();
         assert!(after.has_embedded_artwork);
@@ -531,7 +584,7 @@ mod tests {
     fn stale_preview_and_existing_partial_leave_original_untouched() {
         let fixture = Fixture::new();
         let path = fixture.track("one.m4a");
-        let cover = normalize(png(1200, 1200), "test".into()).unwrap();
+        let cover = normalize(png(1200, 1200)).unwrap();
         let before = file_hash(&path).unwrap();
         assert!(embed(&path, &[0; 32], &cover).is_err());
         let partial = fixture.0.join(".one.m4a.artwork.partial.m4a");
@@ -546,23 +599,28 @@ mod tests {
         let fixture = Fixture::new();
         let one = fixture.track("one.m4a");
         let two = fixture.track("two.m4a");
-        let cover = normalize(png(1200, 1200), "test".into()).unwrap();
+        let cover = normalize(png(1200, 1200)).unwrap();
         embed(&one, &file_hash(&one).unwrap(), &cover).unwrap();
-        fs::write(fixture.0.join("cover.png"), png(1200, 1200)).unwrap();
+        let local_image = fixture.0.join("cover.png");
+        fs::write(&local_image, png(1200, 1200)).unwrap();
         let track = library::read_track(&two).unwrap();
         let plan = prepare(vec![track.clone()]).unwrap();
         assert!(plan.cover.source.starts_with("Embedded:"));
-        assert_eq!(plan.cover.bytes, cover.bytes);
+        assert_eq!(plan.cover.bytes, cover);
         let mut different = track.clone();
         different.album = "Other release".into();
         assert!(prepare(vec![track.clone(), different]).is_err());
         let mut different = track.clone();
         different.path = fixture.0.join("other/two.m4a");
         assert!(prepare(vec![track, different]).is_err());
+        apply(plan);
+        assert_eq!(embedded(&one).unwrap().as_deref(), Some(cover.as_slice()));
+        assert_eq!(embedded(&two).unwrap().unwrap(), cover);
+        assert!(local_image.is_file());
     }
 
     #[test]
-    fn previews_first_jpeg_by_filename_without_requiring_a_cover_name() {
+    fn local_embed_uses_and_deletes_only_first_jpeg_by_filename() {
         let fixture = Fixture::new();
         let track = library::read_track(&fixture.track("one.m4a")).unwrap();
         let cover = fixture.0.join("Album booklet 01.JpG");
@@ -572,6 +630,14 @@ mod tests {
         }
         let plan = prepare(vec![track]).unwrap();
         assert_eq!(plan.cover.source, format!("Local: {}", cover.display()));
+        apply(plan);
+        assert!(!cover.exists());
+        for name in [".hidden.jpg", "00.png", "Z.jpeg"] {
+            assert_eq!(
+                fs::read(fixture.0.join(name)).unwrap(),
+                b"must not be selected"
+            );
+        }
     }
 
     #[test]
@@ -597,10 +663,55 @@ mod tests {
         let fixture = Fixture::new();
         let source = fixture.track("source.wav");
         let output = fixture.track("output.m4a");
-        fs::write(fixture.0.join("cover.png"), png(1200, 1200)).unwrap();
+        let image = fixture.0.join("cover.png");
+        let bytes = png(1200, 1200);
+        fs::write(&image, &bytes).unwrap();
         let before = media_hash(&output).unwrap();
         fill_conversion(&source, &output).unwrap();
         assert!(any_art(&output).unwrap());
         assert_eq!(media_hash(&output).unwrap(), before);
+        assert_eq!(fs::read(image).unwrap(), bytes);
+    }
+
+    #[test]
+    fn keeps_source_image_if_any_listed_embedding_fails() {
+        let fixture = Fixture::new();
+        let one = fixture.track("one.m4a");
+        let two = fixture.track("two.m4a");
+        let image = fixture.0.join("cover.png");
+        let bytes = png(200, 200);
+        fs::write(&image, &bytes).unwrap();
+        let plan = prepare(vec![
+            library::read_track(&one).unwrap(),
+            library::read_track(&two).unwrap(),
+        ])
+        .unwrap();
+        fs::write(fixture.0.join(".two.m4a.artwork.partial.m4a"), b"keep").unwrap();
+
+        apply(plan);
+
+        assert!(any_art(&one).unwrap());
+        assert!(!any_art(&two).unwrap());
+        assert_eq!(fs::read(image).unwrap(), bytes);
+    }
+
+    #[test]
+    fn keeps_replacement_source_image_after_embedding_the_preview() {
+        let fixture = Fixture::new();
+        let track = fixture.track("one.m4a");
+        let image = fixture.0.join("cover.png");
+        let previewed = png(200, 200);
+        let replacement = png(200, 201);
+        fs::write(&image, &previewed).unwrap();
+        let plan = prepare(vec![library::read_track(&track).unwrap()]).unwrap();
+        fs::write(&image, &replacement).unwrap();
+
+        apply(plan);
+
+        assert_eq!(
+            embedded(&track).unwrap().unwrap(),
+            normalize(previewed).unwrap()
+        );
+        assert_eq!(fs::read(image).unwrap(), replacement);
     }
 }

@@ -3046,7 +3046,12 @@ fn render_artwork(frame: &mut Frame, dialog: &mut ArtworkDialog, scroll: usize) 
                     .iter()
                     .map(|reason| Line::raw(format!("Skip: {reason}"))),
             );
-            (lines, "↑/↓ scroll · y embed in listed tracks · Esc cancel")
+            let footer = if plan.local_image.is_some() {
+                "↑/↓ scroll · y embed; delete source image on success · Esc cancel"
+            } else {
+                "↑/↓ scroll · y embed in listed tracks · Esc cancel"
+            };
+            (lines, footer)
         }
     };
     let paragraph = Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false });
@@ -4082,10 +4087,11 @@ mod tests {
                         .unwrap();
                     jpeg
                 },
-                source: "Local: /example/cover.jpg".into(),
+                source: "Embedded: /example/two.m4a".into(),
             },
             ready: vec![(PathBuf::from("/example/one.m4a"), [0; 32])],
             skipped: vec!["/example/two.m4a: existing artwork preserved".into()],
+            local_image: None,
         };
         let mut app = App::from_tracks(PathBuf::from("/example"), vec![], 0);
         let preview = ArtworkPreview::new(plan, &Picker::halfblocks()).unwrap();
@@ -4107,7 +4113,7 @@ mod tests {
                     .collect::<String>();
                 assert!(content.contains("y embed"));
                 assert!(content.contains("Warning: under 500 px"));
-                assert!(content.contains("Local:"));
+                assert!(content.contains("Embedded:"));
                 assert!(content.contains("one.m4a"));
             }
         }

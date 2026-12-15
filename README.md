@@ -101,6 +101,8 @@ Covers are reduced to at most 1000 pixels on the longest edge, preserving aspect
 
 Each track gets its own standard MP4 `covr` image, so artwork travels with individual files. Audio is not re-encoded. Before replacing a track, Mausiker writes a temporary copy in the same directory, verifies the cover, audio properties, and a SHA-256 hash of the compressed media payload, and checks that the original has not changed since preview. Each track is committed separately; the result dialog reports successes and failures. Existing partial files are never overwritten.
 
+When `a` uses a local image, `y` also confirms deleting that source file after every listed embed succeeds. Mausiker keeps the image if any write fails or the source changed after preview. Other image files and embedded sources are not deleted. Conversion never deletes cover images.
+
 Conversion preserves existing artwork and fills missing covers from matching sibling tracks or local cover files before output verification. It does not fetch online covers automatically; use `a` on the resulting M4As for online lookup and review.
 
 ## Run
